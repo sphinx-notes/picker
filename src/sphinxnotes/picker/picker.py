@@ -15,7 +15,7 @@ from docutils import nodes
 
 from sphinx.util import logging
 
-from .snippets import Snippet, Section, Document, Code
+from .snippets import Snippet, Section, Document, Code, MissingSourceError
 
 if TYPE_CHECKING:
     from sphinx.application import Sphinx
@@ -84,14 +84,17 @@ class SnippetPicker(nodes.SparseNodeVisitor):
         section = self._sections.pop()
         assert section == node
 
-        # Always pick document.
-        if len(self._sections) == 0:
-            self.snippets.append((Document(self.document), node))
+        try:
+            if not self._sections:
+                snippet = Document(self.document)
+            elif self._is_empty_non_leaf_section(node):
+                return
+            else:
+                snippet = Section(node)
+        except MissingSourceError as e:
+            logger.debug('Skip section %s: %s', node.get('ids'), e)
             return
-        # Skip non-leaf section without content
-        if self._is_empty_non_leaf_section(node):
-            return
-        self.snippets.append((Section(node), node))
+        self.snippets.append((snippet, node))
 
     def unknown_visit(self, node: nodes.Node) -> None:
         pass  # Ignore any unknown node

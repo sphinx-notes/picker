@@ -12,13 +12,16 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 import itertools
 from os import path
-import sys
 from pygments.lexers.shell import BashSessionLexer
 
 from docutils import nodes
 
 if TYPE_CHECKING:
     from sphinx.environment import BuildEnvironment
+
+
+class MissingSourceError(ValueError):
+    """A snippet cannot be traced to a source location."""
 
 
 class Snippet(object):
@@ -65,24 +68,24 @@ class Snippet(object):
 
         env: BuildEnvironment = nodes[0].document.settings.env  # type: ignore
 
-        file, docname = None, None
-        for node in nodes:
-            if (src := nodes[0].source) and path.exists(src):
-                file = src
-                docname = env.path2doc(file)
-                break
-        if not file or not docname:
-            raise ValueError(f'Nodes {nodes} lacks source file or docname')
-        self.file = file
+        located = [n for n in nodes if n.line and n.source and path.isfile(n.source)]
+        if not located:
+            raise MissingSourceError('No source location for snippet')
+        self.file = located[0].source
+        docname = env.path2doc(self.file)
+        # A MyST include can have a real source file (e.g. part.inc) but
+        # no document of its own. Its anchor belongs to the containing page.
+        if not docname and (source := nodes[0].document.get('source')):
+            docname = env.path2doc(source)
+        if not docname:
+            raise MissingSourceError(f'No document for {self.file}')
         self.docname = docname
 
-        lineno = [sys.maxsize, -sys.maxsize]
-        for node in nodes:
-            if not node.line:
-                continue  # Skip node that have None line, I dont know why
-            lineno[0] = min(lineno[0], _line_of_start(node))
-            lineno[1] = max(lineno[1], _line_of_end(node))
-        self.lineno = (lineno[0], lineno[1])
+        local = [n for n in located if n.source == self.file]
+        self.lineno = (
+            min(_line_of_start(n) for n in local),
+            max(_line_of_end(n) for n in local),
+        )
 
         source = []
         with open(self.file, 'r') as f:
@@ -202,27 +205,31 @@ class Document(Section):
 
 def _line_of_start(node: nodes.Node) -> int:
     assert node.line
-    if isinstance(node, nodes.title):
-        if isinstance(node.parent.parent, nodes.document):
-            # Spceial case for Document Title / Subtitle
+    if isinstance(node, (nodes.title, nodes.section)):
+        section = node.parent if isinstance(node, nodes.title) else node
+        if isinstance(section.parent, nodes.document):
             return 1
-        else:
-            # Spceial case for section title
-            return node.line - 1
-    elif isinstance(node, nodes.section):
-        if isinstance(node.parent, nodes.document):
-            # Spceial case for top level section
-            return 1
-        else:
-            # Spceial case for section
-            return node.line - 1
+        # MyST reports the heading line. reStructuredText reports its underline.
+        # Use the containing page's format even for files such as part.inc.
+        suffix = path.splitext(node.document['source'])[1]
+        if node.document.settings.env.config.source_suffix.get(suffix) != 'markdown':
+            return max(1, node.line - 1)
+        # Older MyST versions report one line too far into an include.
+        # Only adjust when the preceding line actually contains this heading.
+        if node.line > 1 and node.source != node.document['source']:
+            with open(node.source) as f:
+                prev = next(itertools.islice(f, node.line - 2, None), '').lstrip()
+            title = section[0].rawsource or section[0].astext()
+            if prev.startswith('#') and prev.lstrip('#').strip() == title:
+                return node.line - 1
     return node.line
 
 
 def _line_of_end(node: nodes.Node) -> int:
     next_node = node.next_node(descend=False, siblings=True, ascend=True)
     while next_node:
-        if next_node.line:
+        # Line numbers from included files use a different coordinate system.
+        if next_node.line and next_node.source == node.source:
             return _line_of_start(next_node)
         next_node = next_node.next_node(
             # Some nodes' line attr is always None, but their children has
@@ -233,8 +240,8 @@ def _line_of_end(node: nodes.Node) -> int:
             ascend=True,
             siblings=True,
         )
-    # No line found, return the max line of source file
+    # The end of the range is exclusive.
     if node.source and path.exists(node.source):
         with open(node.source) as f:
-            return sum(1 for _ in f)
+            return sum(1 for _ in f) + 1
     raise AttributeError('None source attr of node %s' % node)
